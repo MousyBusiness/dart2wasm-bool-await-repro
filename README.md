@@ -1,10 +1,13 @@
-# dart2wasm repro: `bool |= await` in a try block emits invalid wasm
+# `bool |= await` in a try block breaks `dart compile wasm`
 
-Minimal reproduction of a dart2wasm miscompile that survives the
-dart-lang/sdk#63843 fix (present in Dart 3.13.1). Reduced from a large
-Flutter app whose `--wasm` build has been broken since 2026-07.
+This line, inside a `try` block, makes dart2wasm produce a broken wasm
+module. The build fails at the wasm-opt step:
 
-## The trigger
+```dart
+changed |= await applyState();
+```
+
+Full function:
 
 ```dart
 Future<bool> applyState() async => true;
@@ -20,32 +23,21 @@ Future<bool> poll() async {
 }
 ```
 
-`boolLocal = boolLocal | await <Future<bool>>` inside **any** try block
-(catch or finally). All of these matter:
-
-- **bool `|` or `&`** — plain assignment (`changed = await f()`) compiles,
-  and int arithmetic (`n = n + await f()`) compiles. Writing it as `|=` or
-  desugared `changed = changed | await f()` makes no difference.
-- **a surrounding try** — the same statement outside any try compiles.
-- **the await on the right operand** — the suspend point splits the
-  binary operator; the saved left operand appears to come back with the
-  wrong type in the resumption path.
-
 ## Reproduce
 
-Pure Dart (no Flutter):
+Pure Dart, no Flutter:
 
 ```sh
 dart compile wasm -O2 -o repro.wasm bin/repro.dart
 ```
 
-Flutter (this project — same trigger in `lib/main.dart`):
+Or as a Flutter app (same code in `lib/main.dart`):
 
 ```sh
 flutter build web --wasm
 ```
 
-## Error
+Both fail with:
 
 ```text
 Exception: wasm-opt failed on module repro.wasm with exit code 1:
@@ -54,44 +46,59 @@ Exception: wasm-opt failed on module repro.wasm with exit code 1:
 Fatal: error parsing wasm (try --debug for more info)
 ```
 
-Optimization-level matrix (`dart compile wasm -O<n>`):
+## What makes it fail
+
+All three parts are needed. Change any one and it compiles:
+
+| Change | Result |
+|---|---|
+| `changed \|= await f()` in a try block | **fails** |
+| Same line, written as `changed = changed \| await f()` | **fails** |
+| Same, but with `&` instead of `\|` | **fails** |
+| Same line, but no try block around it | compiles |
+| `changed = await f()` (no `\|`) | compiles |
+| Ints instead of bools: `n = n + await f()` | compiles |
+| Await first, then combine: `final x = await f(); changed = changed \| x;` | compiles (workaround) |
+
+So: a **bool** local, updated with `|` or `&`, where the right side is an
+**await**, inside a **try**. It doesn't matter if the try has a `catch` or a
+`finally`.
+
+## Optimization levels
 
 ```text
--O0  succeeds
--O1  parse exception: invalid type on stack (at 0:63824)
--O2  parse exception: invalid type on stack (at 0:56648)
--O3  parse exception: invalid type on stack (at 0:55402)
--O4  parse exception: invalid type on stack (at 0:55402)
+-O0  compiles
+-O1  fails
+-O2  fails  (flutter release default)
+-O3  fails
+-O4  fails
 ```
 
-## SDKs tested
+## Versions tested
 
-- Dart 3.13.1 stable (from Flutter 3.47.1, SDK revision
-  `852b3e3608906afbe6102573cfd4407aeedd1b78`) — **contains** the #63843
-  cherry-pick `8c7d961f`, still fails.
-- Dart 3.14.0-147.0.dev (from flutter master 3.48.0-0.2.pre, SDK revision
-  `cb056da580b6357c87b4dbea6ae850a6d808cea6`) — still fails. (That
-  revision predates `ed1f2c32e120` and `db800a06387b`.)
+Both fail:
 
-Host: macOS arm64.
+- Dart 3.13.1 stable (Flutter 3.47.1). This version already includes the
+  fix for #63843 (`8c7d961f`) — this is a different bug.
+- Dart 3.14.0-147.0.dev (Flutter master 3.48.0-0.2.pre).
 
-## Provenance
+macOS arm64.
 
-In the originating app the failing function symbolized (via
-`--phases=cfe,tfa,codegen` + `--no-strip-wasm`, then mapping Binaryen's
-error offset through the wasm name section) to a single async method
-containing `changed |= await _applyState(pr);`. Stubbing that one method
-made the entire ~50 MB module parse and validate cleanly.
+## Where this came from
 
-## Related (not reproduced by this project)
+Reduced from a large Flutter app that hasn't been able to build for wasm
+since July 2026. The whole ~50 MB module failed to validate because of one
+`changed |= await _applyState(pr);` line. We found it by compiling with
+`--phases=cfe,tfa,codegen --no-strip-wasm`, running wasm-opt by hand, and
+looking up which function owned the byte offset in the error. Stubbing
+that one method made the whole module pass.
 
-Fixing the trigger above in the originating app makes it compile at -O2,
-but the output then traps on the first DOM event after boot:
-`Uncaught RuntimeError: unreachable` inside
-`Dynamic dispatcher for MethodCallShape(call pos:1)`, reached via
-package:web `streams.dart:218` (`(handleData as dynamic)(e)`) under zone
-dispatch — the same failure that app shipped into production from Dart
-3.12.0 at -O3 in 2026-07. A small app (this scaffold + `dart_eval`, which
-adds a third-party `Type` implementation and a large dynamic-dispatch
-surface) compiles and boots fine, so that second miscompile appears to
-require a large program; it is not reduced here.
+## A second bug (not reproduced here)
+
+With the line above rewritten, the same app compiles — but then crashes on
+startup: `RuntimeError: unreachable` inside
+`Dynamic dispatcher for MethodCallShape(call pos:1)`, hit as soon as the
+first DOM event fires (via package:web `streams.dart:218`,
+`(handleData as dynamic)(e)`). A small app doesn't trigger it, so it seems
+to need a large amount of dynamic dispatch. Mentioned here for context
+only.
